@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+
+build/
+dist/
+
+media_player_config.json
+启动日志.txt
+
+.venv/
+venv/
+env/
+
+*.log
