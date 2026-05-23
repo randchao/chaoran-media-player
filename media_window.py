@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
+import os
 import sys
 import shutil
 import webbrowser
 from pathlib import Path
 
 import vlc
-from PyQt6.QtCore import QEvent, QRect, Qt, QTimer
-from PyQt6.QtGui import QAction, QBrush, QKeySequence, QPixmap
+from PyQt6.QtCore import QEvent, QRect, Qt, QTimer, QUrl
+from PyQt6.QtGui import QAction, QBrush, QDesktopServices, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QKeySequenceEdit,
     QLabel,
     QListWidget,
     QListWidgetItem,
@@ -25,6 +28,8 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -42,6 +47,8 @@ class MediaWindow(QMainWindow):
 
         self.config = load_config()
         self.current_folder = Path(self.config["last_folder"]) if self.config.get("last_folder") else None
+        self.filter_target_folder = Path(self.config["filter_target_folder"]) if self.config.get("filter_target_folder") else None
+        self.filter2_target_folder = Path(self.config["filter2_target_folder"]) if self.config.get("filter2_target_folder") else None
         self.current_mode = ""
         self.playlist: list[Path] = []
         self.current_index = -1
@@ -51,6 +58,9 @@ class MediaWindow(QMainWindow):
         self.zoom_percent = 100
         self.playlist_select_mode = False
         self.is_user_dragging_video = False
+        self.is_viewer_maximized = False
+        self.normal_splitter_sizes: list[int] = []
+        self.is_muted = False
         self.is_dragging_image = False
         self.image_drag_start_position = None
         self.image_drag_start_h = 0
@@ -84,6 +94,10 @@ class MediaWindow(QMainWindow):
         self.slideshow_timer = QTimer(self)
         self.slideshow_timer.timeout.connect(self.show_next_media)
 
+        self.toast_timer = QTimer(self)
+        self.toast_timer.setSingleShot(True)
+        self.toast_timer.timeout.connect(self.hide_toast)
+
         self._build_ui()
         self._build_shortcuts()
         self.installEventFilter(self)
@@ -99,6 +113,24 @@ class MediaWindow(QMainWindow):
         root_layout.setContentsMargins(16, 14, 16, 16)
         root_layout.setSpacing(8)
         self.setCentralWidget(self.central_root)
+
+        self.toast_label = QLabel(self.central_root)
+        self.toast_label.setObjectName("toastLabel")
+        self.toast_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.toast_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.toast_label.hide()
+        self.toast_label.setStyleSheet(
+            """
+            QLabel#toastLabel {
+                background: rgba(22, 163, 74, 128);
+                color: white;
+                border-radius: 14px;
+                font-size: 32px;
+                font-weight: 700;
+                padding: 26px 48px;
+            }
+            """
+        )
 
         self.title_bar = QFrame()
         self.title_bar.setObjectName("titleBar")
@@ -169,12 +201,12 @@ class MediaWindow(QMainWindow):
             title_layout.addWidget(button)
         root_layout.addWidget(self.title_bar)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        root_layout.addWidget(splitter, stretch=1)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        root_layout.addWidget(self.splitter, stretch=1)
 
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
+        self.left_panel = QWidget()
+        left_layout = QVBoxLayout(self.left_panel)
         left_layout.setContentsMargins(0, 0, 8, 0)
         left_layout.setSpacing(8)
 
@@ -223,6 +255,8 @@ class MediaWindow(QMainWindow):
         self.video_progress_slider.setRange(0, 1000)
         self.video_progress_slider.sliderPressed.connect(lambda: setattr(self, "is_user_dragging_video", True))
         self.video_progress_slider.sliderReleased.connect(self.seek_video_to_slider)
+        self.video_progress_slider_default_mouse_press = self.video_progress_slider.mousePressEvent
+        self.video_progress_slider.mousePressEvent = self.video_progress_mouse_press
         self.video_time_label = QLabel("00:00 / 00:00")
         self.video_time_label.setMinimumWidth(105)
         video_progress_layout.addWidget(self.video_progress_slider, stretch=1)
@@ -244,7 +278,9 @@ class MediaWindow(QMainWindow):
         image_zoom_layout.addWidget(self.zoom_label)
         left_layout.addWidget(self.image_zoom_row)
 
-        controls_row = QHBoxLayout()
+        self.controls_container = QWidget()
+        controls_row = QHBoxLayout(self.controls_container)
+        controls_row.setContentsMargins(0, 0, 0, 0)
         controls_row.setSpacing(8)
         self.open_button = QPushButton("打开媒体")
         self.prev_button = QPushButton("上一项")
@@ -263,22 +299,95 @@ class MediaWindow(QMainWindow):
             self.original_button,
         ]:
             controls_row.addWidget(button)
-        left_layout.addLayout(controls_row)
+        left_layout.addWidget(self.controls_container)
 
-        secondary_row = QHBoxLayout()
+        self.secondary_container = QWidget()
+        secondary_row = QHBoxLayout(self.secondary_container)
+        secondary_row.setContentsMargins(0, 0, 0, 0)
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
         self.volume_slider.setRange(0, 100)
+        self.volume_slider.setFixedWidth(150)
         self.volume_slider.setValue(int(self.config.get("volume", 70)))
+        self.mute_button = QPushButton("静音")
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(1, 60)
         self.interval_spin.setValue(int(self.config.get("interval_seconds", 3)))
         self.interval_spin.setSuffix(" 秒")
         secondary_row.addWidget(QLabel("音量"))
-        secondary_row.addWidget(self.volume_slider, stretch=1)
+        secondary_row.addWidget(self.volume_slider)
+        secondary_row.addWidget(self.mute_button)
+        secondary_row.addStretch(1)
         secondary_row.addSpacing(12)
         secondary_row.addWidget(QLabel("图片间隔"))
         secondary_row.addWidget(self.interval_spin)
-        left_layout.addLayout(secondary_row)
+        left_layout.addWidget(self.secondary_container)
+
+        self.filter_container = QWidget()
+        filter_row = QHBoxLayout(self.filter_container)
+        filter_row.setContentsMargins(0, 0, 0, 0)
+        filter_row.setSpacing(8)
+        self.filter_folder_button = QPushButton("选择保存位置")
+        self.filter_copy_checkbox = QCheckBox("复制当前文件到")
+        self.filter_move_checkbox = QCheckBox("剪切当前文件到")
+        self.filter_execute_button = QPushButton("执行操作")
+        self.filter_shortcut_edit = QKeySequenceEdit()
+        self.filter_shortcut_edit.setFixedWidth(120)
+        filter_shortcut = self.config.get("filter_execute_shortcut", "1")
+        shortcut_migrated = False
+        if filter_shortcut in ("", "Ctrl+E"):
+            filter_shortcut = "1"
+            self.config["filter_execute_shortcut"] = filter_shortcut
+            shortcut_migrated = True
+        self.filter_shortcut_edit.setKeySequence(QKeySequence(filter_shortcut))
+        self.filter_open_folder_button = QPushButton("打开文件夹")
+        self.filter_target_label = QLabel(self.filter_target_text(self.filter_target_folder))
+        self.filter_target_label.setMinimumWidth(0)
+        self.filter_target_label.setWordWrap(False)
+        self.filter_copy_checkbox.setChecked(True)
+        filter_row.addWidget(QLabel("分拣1号"))
+        filter_row.addWidget(self.filter_folder_button)
+        filter_row.addWidget(self.filter_copy_checkbox)
+        filter_row.addWidget(self.filter_move_checkbox)
+        filter_row.addWidget(self.filter_execute_button)
+        filter_row.addWidget(QLabel("快捷键"))
+        filter_row.addWidget(self.filter_shortcut_edit)
+        filter_row.addWidget(self.filter_open_folder_button)
+        filter_row.addWidget(self.filter_target_label, stretch=1)
+        left_layout.addWidget(self.filter_container)
+
+        self.filter2_container = QWidget()
+        filter2_row = QHBoxLayout(self.filter2_container)
+        filter2_row.setContentsMargins(0, 0, 0, 0)
+        filter2_row.setSpacing(8)
+        self.filter2_folder_button = QPushButton("选择保存位置")
+        self.filter2_copy_checkbox = QCheckBox("复制当前文件到")
+        self.filter2_move_checkbox = QCheckBox("剪切当前文件到")
+        self.filter2_execute_button = QPushButton("执行操作")
+        self.filter2_shortcut_edit = QKeySequenceEdit()
+        self.filter2_shortcut_edit.setFixedWidth(120)
+        filter2_shortcut = self.config.get("filter2_execute_shortcut", "2")
+        if filter2_shortcut in ("", "Ctrl+Shift+E", "Backspace"):
+            filter2_shortcut = "2"
+            self.config["filter2_execute_shortcut"] = filter2_shortcut
+            shortcut_migrated = True
+        self.filter2_shortcut_edit.setKeySequence(QKeySequence(filter2_shortcut))
+        if shortcut_migrated:
+            save_config(self.config)
+        self.filter2_open_folder_button = QPushButton("打开文件夹")
+        self.filter2_target_label = QLabel(self.filter_target_text(self.filter2_target_folder))
+        self.filter2_target_label.setMinimumWidth(0)
+        self.filter2_target_label.setWordWrap(False)
+        self.filter2_copy_checkbox.setChecked(True)
+        filter2_row.addWidget(QLabel("分拣2号"))
+        filter2_row.addWidget(self.filter2_folder_button)
+        filter2_row.addWidget(self.filter2_copy_checkbox)
+        filter2_row.addWidget(self.filter2_move_checkbox)
+        filter2_row.addWidget(self.filter2_execute_button)
+        filter2_row.addWidget(QLabel("快捷键"))
+        filter2_row.addWidget(self.filter2_shortcut_edit)
+        filter2_row.addWidget(self.filter2_open_folder_button)
+        filter2_row.addWidget(self.filter2_target_label, stretch=1)
+        left_layout.addWidget(self.filter2_container)
 
         for button, color, hover in (
             (self.open_button, "#2563eb", "#1d4ed8"),
@@ -288,6 +397,13 @@ class MediaWindow(QMainWindow):
             (self.delete_current_button, "#e5534b", "#c9362f"),
             (self.fit_button, "#f59e0b", "#d97706"),
             (self.original_button, "#64748b", "#475569"),
+            (self.mute_button, "#475569", "#334155"),
+            (self.filter_folder_button, "#0f766e", "#115e59"),
+            (self.filter_execute_button, "#9333ea", "#7e22ce"),
+            (self.filter_open_folder_button, "#2563eb", "#1d4ed8"),
+            (self.filter2_folder_button, "#0f766e", "#115e59"),
+            (self.filter2_execute_button, "#9333ea", "#7e22ce"),
+            (self.filter2_open_folder_button, "#2563eb", "#1d4ed8"),
         ):
             self.style_control_button(button, color, hover)
 
@@ -295,9 +411,9 @@ class MediaWindow(QMainWindow):
         self.apply_slider_style(self.zoom_slider, "#1976d2")
         self.apply_slider_style(self.volume_slider, "#28a745")
 
-        right_panel = QWidget()
-        right_panel.setMinimumWidth(0)
-        right_layout = QVBoxLayout(right_panel)
+        self.right_panel = QWidget()
+        self.right_panel.setMinimumWidth(0)
+        right_layout = QVBoxLayout(self.right_panel)
         right_layout.setContentsMargins(8, 0, 0, 0)
         right_layout.setSpacing(8)
 
@@ -334,9 +450,9 @@ class MediaWindow(QMainWindow):
         self.folder_label.setWordWrap(True)
         right_layout.addWidget(self.folder_label)
 
-        splitter.addWidget(left_panel)
-        splitter.addWidget(right_panel)
-        splitter.setSizes([760, 300])
+        self.splitter.addWidget(self.left_panel)
+        self.splitter.addWidget(self.right_panel)
+        self.splitter.setSizes([760, 300])
 
         self.statusBar().showMessage("准备就绪")
         self.open_button.clicked.connect(self.open_media)
@@ -346,8 +462,21 @@ class MediaWindow(QMainWindow):
         self.delete_current_button.clicked.connect(self.delete_current_media)
         self.fit_button.clicked.connect(self.fit_image)
         self.original_button.clicked.connect(self.show_original_size)
+        self.mute_button.clicked.connect(self.toggle_mute)
         self.volume_slider.valueChanged.connect(self.set_volume)
         self.interval_spin.valueChanged.connect(self.save_interval)
+        self.filter_folder_button.clicked.connect(self.choose_filter_target_folder)
+        self.filter_copy_checkbox.toggled.connect(self.on_filter_copy_toggled)
+        self.filter_move_checkbox.toggled.connect(self.on_filter_move_toggled)
+        self.filter_execute_button.clicked.connect(self.execute_filter_current_file)
+        self.filter_shortcut_edit.editingFinished.connect(self.save_filter_execute_shortcut)
+        self.filter_open_folder_button.clicked.connect(self.open_filter_target_folder)
+        self.filter2_folder_button.clicked.connect(self.choose_filter2_target_folder)
+        self.filter2_copy_checkbox.toggled.connect(self.on_filter2_copy_toggled)
+        self.filter2_move_checkbox.toggled.connect(self.on_filter2_move_toggled)
+        self.filter2_execute_button.clicked.connect(self.execute_filter2_current_file)
+        self.filter2_shortcut_edit.editingFinished.connect(self.save_filter2_execute_shortcut)
+        self.filter2_open_folder_button.clicked.connect(self.open_filter2_target_folder)
         self.playlist_widget.itemDoubleClicked.connect(self.on_playlist_double_clicked)
         self.playlist_widget.itemClicked.connect(self.on_playlist_clicked)
         self.playlist_select_button.clicked.connect(self.toggle_playlist_select_mode)
@@ -368,6 +497,16 @@ class MediaWindow(QMainWindow):
             action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
             action.triggered.connect(handler)
             self.addAction(action)
+        self.filter_execute_action = QAction(self)
+        self.filter_execute_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.filter_execute_action.triggered.connect(self.execute_filter_current_file)
+        self.addAction(self.filter_execute_action)
+        self.apply_filter_execute_shortcut()
+        self.filter2_execute_action = QAction(self)
+        self.filter2_execute_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.filter2_execute_action.triggered.connect(self.execute_filter2_current_file)
+        self.addAction(self.filter2_execute_action)
+        self.apply_filter2_execute_shortcut()
 
     def open_media(self):
         start_dir = str(self.current_folder) if self.current_folder and self.current_folder.exists() else str(Path.home())
@@ -540,6 +679,9 @@ class MediaWindow(QMainWindow):
         self.show_media(self.playlist[self.current_index])
 
     def handle_navigation_key(self, key: int) -> bool:
+        if key == Qt.Key.Key_Delete:
+            self.delete_current_media()
+            return True
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Up):
             self.show_previous_media()
             return True
@@ -650,6 +792,37 @@ class MediaWindow(QMainWindow):
             return
         self.media_player.set_position(self.video_progress_slider.value() / 1000.0)
 
+    def video_progress_mouse_press(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            self.video_progress_slider_default_mouse_press(event)
+            return
+        if self.current_mode != "video" or self.media_player.get_media() is None:
+            self.video_progress_slider_default_mouse_press(event)
+            return
+
+        option = QStyleOptionSlider()
+        self.video_progress_slider.initStyleOption(option)
+        handle_rect = self.video_progress_slider.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider,
+            option,
+            QStyle.SubControl.SC_SliderHandle,
+            self.video_progress_slider,
+        )
+        if handle_rect.contains(event.position().toPoint()):
+            self.video_progress_slider_default_mouse_press(event)
+            return
+
+        value = QStyle.sliderValueFromPosition(
+            self.video_progress_slider.minimum(),
+            self.video_progress_slider.maximum(),
+            int(event.position().x()),
+            max(1, self.video_progress_slider.width()),
+            self.video_progress_slider.invertedAppearance(),
+        )
+        self.video_progress_slider.setValue(value)
+        self.seek_video_to_slider()
+        event.accept()
+
     def update_video_progress(self):
         if self.current_mode != "video" or self.media_player.get_media() is None:
             return
@@ -668,11 +841,12 @@ class MediaWindow(QMainWindow):
 
     def update_mode_controls(self):
         is_image = self.current_mode == "image"
-        self.image_zoom_row.setVisible(is_image)
+        self.image_zoom_row.setVisible(is_image and not self.is_viewer_maximized)
         self.fit_button.setVisible(is_image)
         self.original_button.setVisible(is_image)
-        self.video_progress_row.setVisible(not is_image)
+        self.video_progress_row.setVisible(not is_image and not self.is_viewer_maximized)
         self.volume_slider.setEnabled(not is_image)
+        self.mute_button.setEnabled(not is_image)
         self.interval_spin.setEnabled(is_image)
         if not is_image and self.slideshow_timer.isActive():
             self.slideshow_timer.stop()
@@ -777,6 +951,125 @@ class MediaWindow(QMainWindow):
             return
         self.delete_paths(paths)
 
+    def choose_filter_target_folder(self):
+        start_folder = str(self.filter_target_folder or self.current_folder or Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "选择筛选文件保存位置", start_folder)
+        if not folder:
+            return
+        self.filter_target_folder = Path(folder)
+        self.filter_target_label.setText(self.filter_target_text(self.filter_target_folder))
+        self.config["filter_target_folder"] = str(self.filter_target_folder)
+        save_config(self.config)
+
+    def choose_filter2_target_folder(self):
+        start_folder = str(self.filter2_target_folder or self.current_folder or Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "选择分拣2号保存位置", start_folder)
+        if not folder:
+            return
+        self.filter2_target_folder = Path(folder)
+        self.filter2_target_label.setText(self.filter_target_text(self.filter2_target_folder))
+        self.config["filter2_target_folder"] = str(self.filter2_target_folder)
+        save_config(self.config)
+
+    @staticmethod
+    def filter_target_text(folder: Path | None) -> str:
+        return folder.name if folder else "未选择保存位置"
+
+    def on_filter_copy_toggled(self, checked: bool):
+        if checked:
+            self.filter_move_checkbox.setChecked(False)
+        elif not self.filter_move_checkbox.isChecked():
+            self.filter_copy_checkbox.setChecked(True)
+
+    def on_filter_move_toggled(self, checked: bool):
+        if checked:
+            self.filter_copy_checkbox.setChecked(False)
+        elif not self.filter_copy_checkbox.isChecked():
+            self.filter_move_checkbox.setChecked(True)
+
+    def on_filter2_copy_toggled(self, checked: bool):
+        if checked:
+            self.filter2_move_checkbox.setChecked(False)
+        elif not self.filter2_move_checkbox.isChecked():
+            self.filter2_copy_checkbox.setChecked(True)
+
+    def on_filter2_move_toggled(self, checked: bool):
+        if checked:
+            self.filter2_copy_checkbox.setChecked(False)
+        elif not self.filter2_copy_checkbox.isChecked():
+            self.filter2_move_checkbox.setChecked(True)
+
+    def execute_filter_current_file(self):
+        if self.current_path is None:
+            QMessageBox.information(self, APP_NAME, "当前没有正在播放或查看的媒体文件。")
+            return
+        if self.filter_target_folder is None:
+            QMessageBox.information(self, APP_NAME, "请先选择保存文件的位置。")
+            return
+        move = self.filter_move_checkbox.isChecked()
+        self.transfer_playlist_paths([self.current_path], self.filter_target_folder, move=move)
+
+    def execute_filter2_current_file(self):
+        if self.current_path is None:
+            QMessageBox.information(self, APP_NAME, "当前没有正在播放或查看的媒体文件。")
+            return
+        if self.filter2_target_folder is None:
+            QMessageBox.information(self, APP_NAME, "请先选择分拣2号保存位置。")
+            return
+        move = self.filter2_move_checkbox.isChecked()
+        self.transfer_playlist_paths([self.current_path], self.filter2_target_folder, move=move)
+
+    def open_filter_target_folder(self):
+        if self.filter_target_folder is None:
+            QMessageBox.information(self, APP_NAME, "请先选择保存文件的位置。")
+            return
+        if not self.filter_target_folder.exists() or not self.filter_target_folder.is_dir():
+            QMessageBox.warning(self, APP_NAME, "保存位置不存在，请重新选择。")
+            return
+        self.open_folder_in_explorer(self.filter_target_folder)
+
+    def open_filter2_target_folder(self):
+        if self.filter2_target_folder is None:
+            QMessageBox.information(self, APP_NAME, "请先选择分拣2号保存位置。")
+            return
+        if not self.filter2_target_folder.exists() or not self.filter2_target_folder.is_dir():
+            QMessageBox.warning(self, APP_NAME, "分拣2号保存位置不存在，请重新选择。")
+            return
+        self.open_folder_in_explorer(self.filter2_target_folder)
+
+    def open_folder_in_explorer(self, folder: Path):
+        try:
+            folder = folder.resolve()
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+            if not opened and sys.platform.startswith("win"):
+                os.startfile(str(folder))
+        except Exception as exc:
+            QMessageBox.warning(self, APP_NAME, f"打开文件夹失败：\n{exc}")
+
+    def save_filter_execute_shortcut(self):
+        sequence = self.filter_shortcut_edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText)
+        self.config["filter_execute_shortcut"] = sequence
+        save_config(self.config)
+        self.apply_filter_execute_shortcut()
+
+    def apply_filter_execute_shortcut(self):
+        sequence = self.filter_shortcut_edit.keySequence()
+        self.filter_execute_action.setShortcut(sequence)
+        text = sequence.toString(QKeySequence.SequenceFormat.NativeText)
+        self.filter_execute_button.setToolTip(f"快捷键：{text}" if text else "未设置快捷键")
+
+    def save_filter2_execute_shortcut(self):
+        sequence = self.filter2_shortcut_edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText)
+        self.config["filter2_execute_shortcut"] = sequence
+        save_config(self.config)
+        self.apply_filter2_execute_shortcut()
+
+    def apply_filter2_execute_shortcut(self):
+        sequence = self.filter2_shortcut_edit.keySequence()
+        self.filter2_execute_action.setShortcut(sequence)
+        text = sequence.toString(QKeySequence.SequenceFormat.NativeText)
+        self.filter2_execute_button.setToolTip(f"快捷键：{text}" if text else "未设置快捷键")
+
     def copy_playlist_paths_to_folder(self, paths: list[Path]):
         target_folder = self.choose_transfer_target_folder("选择复制到的文件夹")
         if target_folder is None:
@@ -852,6 +1145,8 @@ class MediaWindow(QMainWindow):
         if failed:
             QMessageBox.warning(self, APP_NAME, f"部分文件{action_text}失败：\n" + "\n".join(failed[:8]))
         self.statusBar().showMessage(f"已{action_text} {len(completed)} 个文件到：{target_folder}")
+        if completed:
+            self.show_toast(f"{action_text}到 {target_folder.name} 成功")
 
     def delete_paths(self, paths: list[Path]):
         if self.current_path in paths:
@@ -913,9 +1208,26 @@ class MediaWindow(QMainWindow):
                 item.setForeground(QBrush())
 
     def set_volume(self, value: int):
-        self.media_player.audio_set_volume(value)
+        if self.is_muted:
+            self.is_muted = False
+            self.apply_mute_state()
+        else:
+            self.media_player.audio_set_volume(value)
         self.config["volume"] = value
         save_config(self.config)
+
+    def toggle_mute(self):
+        self.is_muted = not self.is_muted
+        self.apply_mute_state()
+
+    def apply_mute_state(self):
+        self.mute_button.setText("取消静音" if self.is_muted else "静音")
+        try:
+            self.media_player.audio_set_mute(self.is_muted)
+        except Exception:
+            self.media_player.audio_set_volume(0 if self.is_muted else self.volume_slider.value())
+        if not self.is_muted:
+            self.media_player.audio_set_volume(self.volume_slider.value())
 
     def save_interval(self, value: int):
         self.config["interval_seconds"] = value
@@ -1082,22 +1394,73 @@ class MediaWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self.toast_label.isVisible():
+            self.position_toast()
         if self.current_mode == "image" and self.fit_to_window:
             self.update_image_view()
 
+    def show_toast(self, message: str, duration_ms: int = 1200):
+        self.toast_label.setText(message)
+        self.toast_label.adjustSize()
+        self.position_toast()
+        self.toast_label.raise_()
+        self.toast_label.show()
+        self.toast_timer.start(duration_ms)
+
+    def hide_toast(self):
+        self.toast_label.hide()
+
+    def position_toast(self):
+        viewer_pos = self.viewer_stack.mapTo(self.central_root, self.viewer_stack.rect().topLeft())
+        x = viewer_pos.x() + max(0, (self.viewer_stack.width() - self.toast_label.width()) // 2)
+        y = viewer_pos.y() + max(0, (self.viewer_stack.height() - self.toast_label.height()) // 2)
+        self.toast_label.move(x, y)
+
     def viewer_double_click(self, event):
-        self.toggle_fullscreen()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.toggle_viewer_maximized()
+            event.accept()
+
+    def toggle_viewer_maximized(self):
+        self.set_viewer_maximized(not self.is_viewer_maximized)
+
+    def set_viewer_maximized(self, enabled: bool):
+        self.is_viewer_maximized = enabled
+        if enabled:
+            self.normal_splitter_sizes = self.splitter.sizes()
+        self.title_bar.setVisible(not enabled)
+        self.file_label.setVisible(not enabled)
+        self.video_progress_row.setVisible(not enabled and self.current_mode != "image")
+        self.image_zoom_row.setVisible(not enabled and self.current_mode == "image")
+        self.controls_container.setVisible(not enabled)
+        self.secondary_container.setVisible(not enabled)
+        self.filter_container.setVisible(not enabled)
+        self.filter2_container.setVisible(not enabled)
+        self.right_panel.setVisible(not enabled)
+        self.statusBar().setVisible(not enabled)
+        if enabled:
+            self.splitter.setSizes([1, 0])
+        elif self.normal_splitter_sizes:
+            self.splitter.setSizes(self.normal_splitter_sizes)
+        self.apply_window_border_style(fullscreen=enabled)
+        if self.current_mode == "image" and self.fit_to_window:
+            self.update_image_view()
 
     def toggle_fullscreen(self):
         if self.isFullScreen():
             self.exit_fullscreen()
             return
+        if self.is_viewer_maximized:
+            self.set_viewer_maximized(False)
         self.showFullScreen()
         self.apply_window_border_style(fullscreen=True)
         self.title_bar.hide()
         self.statusBar().hide()
 
     def exit_fullscreen(self):
+        if self.is_viewer_maximized:
+            self.set_viewer_maximized(False)
+            return
         if self.isFullScreen():
             self.showNormal()
             self.title_bar.show()

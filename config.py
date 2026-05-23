@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 import json
+import os
 import sys
 from pathlib import Path
 
 
 APP_NAME = "超然求索媒体播放器"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.19"
 
 VIDEO_EXTS = {
     ".mp4",
@@ -45,6 +46,10 @@ def app_dir() -> Path:
 
 
 def config_path() -> Path:
+    if getattr(sys, "frozen", False):
+        base = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+        base.mkdir(parents=True, exist_ok=True)
+        return base / "media_player_config.json"
     return app_dir() / "media_player_config.json"
 
 

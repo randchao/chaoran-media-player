@@ -1,6 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import importlib.util
 import os
+from pathlib import Path
+
+config_spec = importlib.util.spec_from_file_location("app_config", Path.cwd() / "config.py")
+app_config = importlib.util.module_from_spec(config_spec)
+config_spec.loader.exec_module(app_config)
+APP_NAME = app_config.APP_NAME
+APP_VERSION = app_config.APP_VERSION
 
 vlc_dir = r"C:\Program Files\VideoLAN\VLC"
 vlc_binaries = [
@@ -41,7 +49,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='超然求索媒体播放器',
+    name=f'{APP_NAME}_v{APP_VERSION}',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

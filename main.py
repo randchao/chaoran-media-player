@@ -1,25 +1,26 @@
 # -*- coding: utf-8 -*-
+import os
 import sys
 import traceback
-from datetime import datetime
 
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from config import APP_NAME, app_dir
+from config import APP_NAME
 
 
-def write_startup_log(message: str):
-    log_path = app_dir() / "启动日志.txt"
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        with log_path.open("a", encoding="utf-8") as handle:
-            handle.write(f"[{timestamp}] {message}\n")
-    except Exception:
-        pass
+def configure_bundled_vlc():
+    """Allow python-vlc to find libvlc when the app is packed as one exe."""
+    if not getattr(sys, "frozen", False):
+        return
+    bundle_dir = getattr(sys, "_MEIPASS", "")
+    if not bundle_dir:
+        return
+    os.environ["PATH"] = bundle_dir + os.pathsep + os.environ.get("PATH", "")
+    os.environ.setdefault("VLC_PLUGIN_PATH", os.path.join(bundle_dir, "plugins"))
 
 
 def main() -> int:
-    write_startup_log("正在启动超然求索媒体播放器...")
+    configure_bundled_vlc()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
 
@@ -31,7 +32,7 @@ def main() -> int:
         return app.exec()
     except Exception as exc:
         detail = traceback.format_exc()
-        write_startup_log(detail)
+        print(detail, file=sys.stderr)
         QMessageBox.critical(None, APP_NAME, f"程序启动失败：\n{exc}")
         return 1
 
